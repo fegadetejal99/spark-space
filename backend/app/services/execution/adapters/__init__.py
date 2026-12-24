@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import asyncio
 import csv
 import json
@@ -9,6 +10,7 @@ import socket
 import sqlite3
 import sys
 from abc import ABC
+from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
 from typing import Any
@@ -503,6 +505,73 @@ def _pandas_type_to_postgres(dtype) -> str:
 # Spark Connect Adapter
 # ---------------------------------------------------------------------------
 
+_SAFE_BUILTINS: dict[str, Any] = {
+    "abs": abs,
+    "all": all,
+    "any": any,
+    "bool": bool,
+    "dict": dict,
+    "enumerate": enumerate,
+    "float": float,
+    "int": int,
+    "isinstance": isinstance,
+    "len": len,
+    "list": list,
+    "max": max,
+    "min": min,
+    "print": print,
+    "range": range,
+    "round": round,
+    "set": set,
+    "sorted": sorted,
+    "str": str,
+    "sum": sum,
+    "tuple": tuple,
+    "zip": zip,
+    "None": None,
+    "True": True,
+    "False": False,
+}
+
+_FORBIDDEN_NAMES: frozenset[str] = frozenset({
+    "eval",
+    "exec",
+    "compile",
+    "open",
+    "input",
+    "__import__",
+    "getattr",
+    "setattr",
+    "delattr",
+    "globals",
+    "locals",
+    "vars",
+    "dir",
+    "breakpoint",
+    "exit",
+    "quit",
+    "help",
+    "memoryview",
+    "type",
+    "object",
+    "super",
+})
+
+
+def _validate_safe_dataframe_ast(tree: ast.AST) -> None:
+    """Reject imports, dunder access, and unsafe builtins before executing DataFrame code."""
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            raise ValueError("Import statements are not allowed in DataFrame cells.")
+        if isinstance(node, (ast.Global, ast.Nonlocal, ast.Delete)):
+            raise ValueError(f"Unsupported statement in DataFrame cell: {type(node).__name__}.")
+        if isinstance(node, ast.Attribute) and node.attr.startswith("_"):
+            raise ValueError(f"Access to private/dunder attribute '{node.attr}' is not allowed.")
+        if isinstance(node, ast.Name):
+            if node.id.startswith("_") or node.id in _FORBIDDEN_NAMES:
+                raise ValueError(f"Use of '{node.id}' is not allowed in DataFrame cells.")
+
+
 class SparkAdapter(DataSourceAdapter):
     """
     Adapter for Spark SQL via Spark Connect.
@@ -516,9 +585,11 @@ class SparkAdapter(DataSourceAdapter):
         self._config = config
 
     def _get_spark_session(self, remote: str) -> SparkSession:
-        """Helper to get Spark session from pipeline configuration. Keeps unit tests happy."""
-        from app.services.execution.pipeline import _get_spark_connect_session
-        return _get_spark_connect_session(remote, self._config)
+        """Return a Spark Connect session for the configured host/port."""
+        host = self._config.get("host", "spark")
+        port = self._config.get("port", 15002)
+        manager = SparkSessionManager.get_instance()
+        return manager.get_session(host, port)
 
     async def validate_connection(self) -> bool:
         host = self._config.get("host", "spark")
@@ -570,17 +641,7 @@ class SparkAdapter(DataSourceAdapter):
         p_warnings = []
 
         try:
-            # Check if using mocked test path or production path
-            is_mock_spark = False
-            # Check if this object's '_get_spark_session' has been mocked in tests
-            if hasattr(self._get_spark_session, "__self__") and hasattr(self._get_spark_session, "_mock_name"):
-                is_mock_spark = True
-
-            if is_mock_spark:
-                spark = self._get_spark_session(remote)
-            else:
-                manager = SparkSessionManager.get_instance()
-                spark = await asyncio.to_thread(manager.get_session, host, port)
+            spark = await asyncio.to_thread(self._get_spark_session, remote)
 
             # Register local datasets as temp views
             await self.register_with_spark(spark, query)
@@ -627,8 +688,7 @@ class SparkAdapter(DataSourceAdapter):
         p_warnings = []
 
         try:
-            manager = SparkSessionManager.get_instance()
-            spark = await asyncio.to_thread(manager.get_session, host, port)
+            spark = await asyncio.to_thread(self._get_spark_session, remote)
 
             # Register local datasets
             await self.register_with_spark(spark, command)
@@ -638,8 +698,9 @@ class SparkAdapter(DataSourceAdapter):
             if postgres_config:
                 p_logs, p_warnings = await register_postgres_tables_in_spark(spark, postgres_config, command)
 
-            # Populate python execution globals
+            # Populate restricted python execution globals (no unrestricted builtins)
             globals_dict = {
+                "__builtins__": _SAFE_BUILTINS,
                 "spark": spark,
                 "pd": pd,
             }
@@ -651,19 +712,16 @@ class SparkAdapter(DataSourceAdapter):
                     locals_dict[t.name] = spark.table(t.name)
             await asyncio.to_thread(load_views_to_locals)
 
-            # Run Python code dynamically and capture stdout
+            # Run validated Python code in a restricted scope and capture stdout
             def run_python_df():
-                import ast
                 code = command.strip()
                 module = ast.parse(code)
                 if not module.body:
                     return pd.DataFrame(), ""
+                _validate_safe_dataframe_ast(module)
 
                 captured_stdout = StringIO()
-                old_stdout = sys.stdout
-                sys.stdout = captured_stdout
-
-                try:
+                with redirect_stdout(captured_stdout):
                     if isinstance(module.body[-1], ast.Expr):
                         expr_val = module.body[-1].value
                         
@@ -705,8 +763,6 @@ class SparkAdapter(DataSourceAdapter):
                         return result.head(limit), captured_stdout.getvalue()
                     else:
                         return pd.DataFrame(), captured_stdout.getvalue()
-                finally:
-                    sys.stdout = old_stdout
 
             result_frame, stdout_logs = await asyncio.to_thread(run_python_df)
             schema = [{"name": name, "type": str(dtype)} for name, dtype in result_frame.dtypes.items()]
@@ -764,7 +820,8 @@ class SparkAdapter(DataSourceAdapter):
 async def register_postgres_tables_in_spark(
     spark: SparkSession,
     postgres_config: dict[str, Any],
-    query: str | None = None
+    query: str | None = None,
+    prefer_jdbc: bool = True,
 ) -> tuple[list[str], list[str]]:
     import asyncpg
     import re
@@ -818,11 +875,8 @@ async def register_postgres_tables_in_spark(
                     if not mentioned:
                         continue
 
-                # Detect if spark is a mock (unit tests assert createDataFrame)
-                is_mock_spark = hasattr(spark, "_mock_name") or type(spark).__name__ in {"Mock", "MagicMock"}
-
-                # 1. Try loading via Spark JDBC (most scalable approach)
-                if not is_mock_spark:
+                # 1. Try loading via Spark JDBC when enabled (most scalable approach)
+                if prefer_jdbc:
                     try:
                         jdbc_url = f"jdbc:postgresql://{host}:{port}/{database}"
                         def load_jdbc():

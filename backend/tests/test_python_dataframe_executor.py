@@ -273,7 +273,7 @@ class SparkPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
         ]
         
         with patch("asyncpg.connect", return_value=mock_conn) as mock_connect:
-            await register_postgres_tables_in_spark(mock_spark, postgres_config)
+            await register_postgres_tables_in_spark(mock_spark, postgres_config, prefer_jdbc=False)
             
             mock_connect.assert_called_once()
             # Verify Spark DataFrame creation and view registration
@@ -303,7 +303,7 @@ class SparkPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
         ]
         
         with patch("asyncpg.connect", return_value=mock_conn) as mock_connect:
-            await register_postgres_tables_in_spark(mock_spark, postgres_config)
+            await register_postgres_tables_in_spark(mock_spark, postgres_config, prefer_jdbc=False)
             
             mock_connect.assert_called_once()
             # Verify Spark database creation SQL call was made

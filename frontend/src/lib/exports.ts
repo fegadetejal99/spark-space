@@ -1,3 +1,13 @@
+const escapeHtml = (value: unknown): string => {
+  if (value === null || value === undefined) return "";
+  return String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+};
+
 export const exportToCSV = (rows: Array<Record<string, unknown>>, title: string): void => {
   if (rows.length === 0) return;
   const headers = Object.keys(rows[0]);
@@ -48,7 +58,7 @@ export const exportToExcel = (rows: Array<Record<string, unknown>>, title: strin
       <table border="1">
         <thead>
           <tr style="background-color: #f3f4f6; font-weight: bold;">
-            ${headers.map((h) => `<th>${h}</th>`).join("")}
+            ${headers.map((h) => `<th>${escapeHtml(h)}</th>`).join("")}
           </tr>
         </thead>
         <tbody>
@@ -57,7 +67,7 @@ export const exportToExcel = (rows: Array<Record<string, unknown>>, title: strin
               (row) => `
             <tr>
               ${headers
-                .map((h) => `<td>${row[h] !== null && row[h] !== undefined ? String(row[h]) : ""}</td>`)
+                .map((h) => `<td>${escapeHtml(row[h])}</td>`)
                 .join("")}
             </tr>
           `
@@ -96,7 +106,7 @@ export const exportToPDF = (rows: Array<Record<string, unknown>>, title: string)
   doc.write(`
     <html>
       <head>
-        <title>${title} - Query Results</title>
+        <title>${escapeHtml(title)} - Query Results</title>
         <style>
           body {
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
@@ -135,11 +145,11 @@ export const exportToPDF = (rows: Array<Record<string, unknown>>, title: string)
         </style>
       </head>
       <body>
-        <h1>${title} - Query Results</h1>
-        <p>Exported on ${new Date().toLocaleString()}</p>
+        <h1>${escapeHtml(title)} - Query Results</h1>
+        <p>Exported on ${escapeHtml(new Date().toLocaleString())}</p>
         <table>
           <thead>
-            <tr>${headers.map((h) => `<th>${h}</th>`).join("")}</tr>
+            <tr>${headers.map((h) => `<th>${escapeHtml(h)}</th>`).join("")}</tr>
           </thead>
           <tbody>
             ${rows
@@ -147,7 +157,7 @@ export const exportToPDF = (rows: Array<Record<string, unknown>>, title: string)
                 (row) => `
               <tr>
                 ${headers
-                  .map((h) => `<td>${row[h] !== null && row[h] !== undefined ? String(row[h]) : ""}</td>`)
+                  .map((h) => `<td>${escapeHtml(row[h])}</td>`)
                   .join("")}
               </tr>
             `

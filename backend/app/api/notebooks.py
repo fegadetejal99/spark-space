@@ -387,20 +387,13 @@ class ParseResponse(BaseModel):
 
 @router.post("/parse-nl", response_model=ParseResponse)
 async def parse_natural_language_prompt(payload: ParseRequest) -> ParseResponse:
-    """Simulated Natural Language to SQL translation API."""
-    prompt = payload.prompt.lower().strip().rstrip("?;")
-    sql = "SELECT * FROM customers_smoke"
-    
-    if "rule" in prompt:
-        sql = "SELECT * FROM rule_type"
-    elif "customer" in prompt:
-        sql = "SELECT * FROM customers_smoke"
-    else:
-        # Match simple patterns like "show [table]"
-        match = re.search(r'(?:show|get|list|select)\s+(?:me\s+)?(?:all\s+)?([a-zA-Z0-9_/]+)', prompt)
-        if match:
-            sql = f"SELECT * FROM {match.group(1)}"
-            
+    """Rule-based Natural Language to SQL translation API."""
+    from app.services.execution.executors.natural_language_executor import translate_nl_prompt
+
+    try:
+        sql = translate_nl_prompt(payload.prompt)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
     return ParseResponse(sql=sql, engine="sqlite")
 
 
